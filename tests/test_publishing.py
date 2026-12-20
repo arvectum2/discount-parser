@@ -131,3 +131,45 @@ def test_publisher_refuses_non_ready_offer_without_reservation(sqlite_db: Path) 
     assert bot.photos == []
     with create_session() as session:
         assert session.scalar(select(func.count()).select_from(Publication)) == 0
+
+
+def test_failed_telegram_send_remains_eligible_and_reuses_reservation_on_retry(sqlite_db: Path) -> None:
+    class FailingBot(FakeBot):
+        async def send_message(self, **kwargs):
+            self.messages.append(kwargs)
+            raise RuntimeError("synthetic send failure")
+
+    channel_id = "@testchannel"
+    with create_session() as session:
+        offer = Offer(title="Retry example", status="ready", discount_percent=Decimal("30"))
+        session.add(offer)
+        session.commit()
+        offer_id = offer.id
+
+    failed_bot = FailingBot()
+    failed = asyncio.run(publish_offer(failed_bot, offer_id=offer_id, channel_id=channel_id))
+    assert failed.status == "failed"
+    assert failed.publication_id is not None
+    assert len(failed_bot.messages) == 1
+    assert failed_bot.photos == []
+    with create_session() as session:
+        record = session.get(Publication, failed.publication_id)
+        assert record is not None
+        assert record.status == "failed"
+        assert record.telegram_message_id is None
+        assert [item.id for item in list_publish_candidates(session, channel_id=channel_id)] == [offer_id]
+
+    working_bot = FakeBot()
+    retry = asyncio.run(publish_offer(working_bot, offer_id=offer_id, channel_id=channel_id))
+    assert retry.status == "published"
+    assert retry.publication_id == failed.publication_id
+    assert retry.telegram_message_id == "101"
+    assert len(working_bot.messages) == 1
+    assert working_bot.photos == []
+    with create_session() as session:
+        assert session.scalar(select(func.count()).select_from(Publication)) == 1
+        record = session.get(Publication, retry.publication_id)
+        assert record is not None
+        assert (record.status, record.telegram_message_id) == ("published", "101")
+        assert session.get(Offer, offer_id).status == "published"
+        assert list_publish_candidates(session, channel_id=channel_id) == []
